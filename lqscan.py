@@ -56,7 +56,8 @@ import numpy as np
 NS = 1000000000
 I64NULL = 9223372036854775807
 I32NULL = 2147483647
-MAXSEC = 4000            # distinct SecurityIDs tracked
+MAXSEC = 8000            # distinct SecurityIDs tracked
+DEFMAX = 8000            # instrument-definition rows (template 54) kept
 HS = 32768               # hash table size (power of two)
 MAXROWS = 1200000        # per-second rows kept
 CHUNK = 64 * 1024 * 1024
@@ -103,13 +104,25 @@ def i64(b, o):
 
 # ------------------------------------------------------------------ book / state
 @_njit
-def get_idx(hkey, hval, nsec, sid):
+def get_idx(hkey, hval, nsec, sid, keep, kn):
+    """Map SecurityID -> instrument index.  Returns -2 for instruments excluded by --secids
+    (cached in the same hash table so later lookups are O(1)), -1 when the table is full."""
     h = ((sid * 48611) ^ (sid // 1000)) & (HS - 1)
     while True:
         k = hkey[h]
         if k == sid:
             return hval[h]
         if k == -1:
+            if kn > 0:
+                ok = 0
+                for j in range(kn):
+                    if keep[j] == sid:
+                        ok = 1
+                        break
+                if ok == 0:
+                    hkey[h] = sid
+                    hval[h] = -2
+                    return -2
             if nsec[0] >= MAXSEC:
                 return -1
             i = nsec[0]
@@ -118,6 +131,34 @@ def get_idx(hkey, hval, nsec, sid):
             nsec[0] = i + 1
             return i
         h = (h + 1) & (HS - 1)
+
+
+@_njit
+def store_def(m, buf, dsym, dgrp, dasset, dnum, nd):
+    """Template 54 (MDInstrumentDefinitionFuture54): root blockLength 224 at m+10."""
+    r = nd[0]
+    if r >= dsym.shape[0]:
+        return
+    b = m + 10
+    for j in range(20):
+        c = int(buf[b + 35 + j])
+        dsym[r, j] = c if 32 <= c < 127 else 0
+    for j in range(6):
+        c = int(buf[b + 23 + j])
+        dgrp[r, j] = c if 32 <= c < 127 else 0
+        c = int(buf[b + 29 + j])
+        dasset[r, j] = c if 32 <= c < 127 else 0
+    dnum[r, 0] = i32(buf, b + 55)              # SecurityID
+    dnum[r, 1] = int(buf[b + 71])              # MaturityMonthYear: year (offset from 2000 or full)
+    dnum[r, 2] = int(buf[b + 72])              # month
+    dnum[r, 3] = int(buf[b + 73])              # day (0 = none)
+    dnum[r, 4] = i64(buf, b + 91)              # MinPriceIncrement mantissa (1e-9)
+    dnum[r, 5] = i64(buf, b + 99)              # DisplayFactor mantissa (1e-9)
+    dnum[r, 6] = i32(buf, b + 199)             # ContractMultiplier
+    dnum[r, 7] = i32(buf, b + 157)             # OpenInterestQty (may be NULL)
+    dnum[r, 8] = i32(buf, b + 161)             # ClearedVolume
+    dnum[r, 9] = int(buf[b + 5])               # SecurityUpdateAction
+    nd[0] = r + 1
 
 
 @_njit
@@ -275,7 +316,8 @@ def scan_chunk(buf, roff, rlen, linktype, port_lo, port_hi,
                R, RF, nrow,
                s_msg, s_ent, s_trd, s_vol, s_bvol, s_svol, s_pxmin, s_pxmax, s_pxlast,
                s_tfirst, s_tlast, s_l1min, s_l1max,
-               pt, cnt, t_end):
+               pt, cnt, t_end,
+               keep, kn, dsym, dgrp, dasset, dnum, nd):
     msgno = 0
     for r in range(roff.shape[0]):
         cnt[0] += 1
@@ -354,7 +396,9 @@ def scan_chunk(buf, roff, rlen, linktype, port_lo, port_hi,
                 e = m + 24
                 for k in range(ne):
                     sid = i32(buf, e + 12)
-                    i = get_idx(hkey, hval, nsec, sid)
+                    i = get_idx(hkey, hval, nsec, sid, keep, kn)
+                    if i == -2:
+                        cnt[8] += 1                  # entry excluded by --secids
                     if i >= 0:
                         if s_tfirst[i] == 0 or t < s_tfirst[i]:
                             s_tfirst[i] = t
@@ -378,7 +422,7 @@ def scan_chunk(buf, roff, rlen, linktype, port_lo, port_hi,
                             sz = i32(buf, e + 8)
                             if sz == I32NULL or sz < 0:
                                 sz = 0
-                            if px == I64NULL:
+                            if px == I64NULL or px < -9000000000000000000:   # null price (INT64_MAX or INT64_MIN)
                                 px = 0
                             if et == 74:                       # 'J' book reset
                                 clear_book(i, bpx, bsz, apx, asz)
@@ -426,6 +470,10 @@ def scan_chunk(buf, roff, rlen, linktype, port_lo, port_hi,
                     e += 32
             elif tmpl == 47:
                 cnt[4] += 1
+            elif tmpl == 54:
+                if m + 234 <= pend and u16(buf, m + 2) == 224:
+                    store_def(m, buf, dsym, dgrp, dasset, dnum, nd)
+                    cnt[9] += 1
             m += size
         # end messages
     # end packets
@@ -436,7 +484,7 @@ def flush_end(cur_sec, t_prev, cur_spread, two_sided, acc_msg, acc_ent, acc_trd,
               acc_bvol, acc_svol, acc_valid, acc_tw, acc_l1, bpx, bsz, apx, asz,
               R, RF, nrow, cnt, hkey, hval, nsec, t_end):
     for h in range(HS):
-        if hkey[h] != -1:
+        if hkey[h] != -1 and hval[h] >= 0:
             i = hval[h]
             sid = hkey[h]
             if sid > 2147483647:
@@ -488,6 +536,8 @@ def main():
     ap.add_argument("--max-packets", type=int, default=0, help="stop after N pcap records (smoke test)")
     ap.add_argument("--max-seconds", type=float, default=0, help="wall-clock safety limit")
     ap.add_argument("--progress", type=int, default=250000, help="print progress every N packets (0=off)")
+    ap.add_argument("--secids", default="", help="comma list of SecurityIDs to track (others are only counted)")
+    ap.add_argument("--names", default="", help="CSV with columns securityID,symbol (e.g. a previous TAG.defs.csv) for labels")
     args = ap.parse_args()
 
     fh, raw_name = open_input(args.input)
@@ -519,13 +569,21 @@ def main():
         pl = sorted(int(x) for x in args.ports.split(",") if x.strip())
         port_lo, port_hi = pl[0], pl[-1]
     L = max(1, min(args.levels, 50))
+    keep = np.array(sorted(int(x) for x in args.secids.split(",") if x.strip()), dtype=np.int32)
+    names = {}
+    if args.names:
+        with open(args.names, encoding="utf-8") as f:
+            for row in csv.DictReader(f):
+                if row.get("securityID") and row.get("symbol"):
+                    names[int(row["securityID"])] = row["symbol"]
 
     # ---- state
     hkey = np.full(HS, -1, dtype=np.int64)
-    hval = np.zeros(HS, dtype=np.int64)
+    hval = np.full(HS, -1, dtype=np.int64)
     nsec = np.zeros(1, dtype=np.int64)
     i64a = lambda *s: np.zeros(s, dtype=np.int64)
     f64a = lambda *s: np.zeros(s, dtype=np.float64)
+    u8a = lambda *s: np.zeros(s, dtype=np.uint8)
     bpx, bsz, apx, asz = i64a(MAXSEC, L), i64a(MAXSEC, L), i64a(MAXSEC, L), i64a(MAXSEC, L)
     mark = i64a(MAXSEC)
     cur_sec = np.full(MAXSEC, -1, dtype=np.int64)
@@ -536,7 +594,9 @@ def main():
     R, RF, nrow = i64a(MAXROWS, NCOL), f64a(MAXROWS, 1), i64a(1)
     s_msg, s_ent, s_trd, s_vol, s_bvol, s_svol = (i64a(MAXSEC) for _ in range(6))
     s_pxmin, s_pxmax, s_pxlast, s_tfirst, s_tlast, s_l1min, s_l1max = (i64a(MAXSEC) for _ in range(7))
-    pt, cnt, t_end = i64a(1000, 256), i64a(8), i64a(1)
+    pt, cnt, t_end = i64a(1000, 256), i64a(10), i64a(1)
+    dsym, dgrp, dasset = u8a(DEFMAX, 20), u8a(DEFMAX, 6), u8a(DEFMAX, 6)
+    dnum, nd = i64a(DEFMAX, 10), i64a(1)
 
     t0 = time.time()
     total = 0
@@ -579,7 +639,8 @@ def main():
                        R, RF, nrow,
                        s_msg, s_ent, s_trd, s_vol, s_bvol, s_svol, s_pxmin, s_pxmax, s_pxlast,
                        s_tfirst, s_tlast, s_l1min, s_l1max,
-                       pt, cnt, t_end)
+                       pt, cnt, t_end,
+                       keep, keep.shape[0], dsym, dgrp, dasset, dnum, nd)
             total += len(offs)
             del arr
             del buf[:pos]
@@ -627,12 +688,12 @@ def main():
                          ("%.6g" % avg) if valid > 0 else "", int(v[C_L1])])
     with w("secid.csv") as f:
         wr = csv.writer(f)
-        wr.writerow(["securityID", "n_msgs", "n_entries", "n_trades", "volume", "buy_volume", "sell_volume",
+        wr.writerow(["securityID", "symbol", "n_msgs", "n_entries", "n_trades", "volume", "buy_volume", "sell_volume",
                      "trade_px_min", "trade_px_max", "trade_px_last", "book_px_min", "book_px_max",
                      "first_time_utc", "last_time_utc"])
         rows = []
         for h in range(HS):
-            if hkey[h] != -1:
+            if hkey[h] != -1 and hval[h] >= 0:
                 i = hval[h]
                 sid = int(hkey[h])
                 if sid > 2147483647:
@@ -640,7 +701,7 @@ def main():
                 rows.append((int(s_msg[i]), sid, i))
         rows.sort(reverse=True)
         for _, sid, i in rows:
-            wr.writerow([sid, int(s_msg[i]), int(s_ent[i]), int(s_trd[i]), int(s_vol[i]), int(s_bvol[i]),
+            wr.writerow([sid, names.get(sid, ""), int(s_msg[i]), int(s_ent[i]), int(s_trd[i]), int(s_vol[i]), int(s_bvol[i]),
                          int(s_svol[i]),
                          s_pxmin[i] / 1e9 if s_pxmin[i] else "", s_pxmax[i] / 1e9 if s_pxmax[i] else "",
                          s_pxlast[i] / 1e9 if s_pxlast[i] else "",
@@ -653,32 +714,61 @@ def main():
         for (a, b) in nz:
             wr.writerow([int(a) + 14000 if int(a) != 999 else 99999, int(b), int(pt[a, b])])
 
+    # ---- instrument definitions (template 54): keep the last row per SecurityID
+    def def_txt(arr, r):
+        s = bytes(int(c) for c in arr[r]).split(b"\x00")[0]
+        return s.decode("ascii", "replace").strip()
+    defs = {}
+    for r in range(int(nd[0])):
+        v = dnum[r]
+        if v[0] <= 0:
+            continue
+        yr = int(v[1])
+        yr = yr + 2000 if yr < 100 else yr
+        mmy = "%04d-%02d" % (yr, int(v[2])) + ("-W%d" % int(v[3]) if 20 <= int(v[3]) <= 30 else "")
+        defs[int(v[0])] = {
+            "securityID": int(v[0]), "symbol": def_txt(dsym, r), "group": def_txt(dgrp, r), "asset": def_txt(dasset, r),
+            "maturity": mmy, "tick": (v[4] / 1e9) if v[4] else "", "display_factor": (v[5] / 1e9) if v[5] else "",
+            "contract_multiplier": int(v[6]), "open_interest": int(v[7]) if v[7] != I32NULL else "",
+            "cleared_volume": int(v[8]) if v[8] != I32NULL else "", "update_action": int(v[9]),
+        }
+    for sid, d in defs.items():
+        names.setdefault(sid, d["symbol"])
+    if defs:
+        with w("defs.csv") as f:
+            wr = csv.DictWriter(f, fieldnames=["securityID", "symbol", "group", "asset", "maturity", "tick", "display_factor",
+                                               "contract_multiplier", "open_interest", "cleared_volume", "update_action"])
+            wr.writeheader()
+            for sid in sorted(defs):
+                wr.writerow(defs[sid])
+
     tf = s_tfirst[:nsec[0]] if nsec[0] else np.zeros(1, dtype=np.int64)
     tf = tf[tf > 0]
     summ = [
         "input: %s" % raw_name,
-        "linktype: %d  nano_timestamps: %s  numba: %s  levels: %d  ports: %s" % (
-            linktype, nano, HAVE_NUMBA, L, args.ports or "all"),
+        "linktype: %d  nano_timestamps: %s  numba: %s  levels: %d  ports: %s  secids: %s" % (
+            linktype, nano, HAVE_NUMBA, L, args.ports or "all", args.secids or "all"),
         "wall: %.1f s" % elapsed,
         "pcap records: %d" % total,
         "udp packets parsed: %d" % cnt[1],
         "messages seen: %d  (46 book entries: %d, 47 MBO skipped: %d, 48 trade entries: %d)" % (cnt[2], cnt[3], cnt[4], cnt[5]),
         "framing errors: %d   per-second rows: %d   rows dropped (cap %d): %d" % (cnt[6], nrow[0], MAXROWS, cnt[7]),
-        "distinct SecurityIDs: %d" % nsec[0],
+        "entries excluded by --secids: %d   instrument definitions (54) stored: %d" % (cnt[8], cnt[9]),
+        "distinct SecurityIDs tracked: %d" % nsec[0],
         "event time range (UTC): %s  ->  %s" % (fmt_time(int(tf.min()) if len(tf) else 0), fmt_time(int(t_end[0]))),
     ]
     with w("run.txt") as f:
         f.write("\n".join(summ) + "\n")
     print("\n".join(summ))
-    print("\ntop SecurityIDs (securityID msgs entries trades volume trade_px_min..max book_px_min..max):")
-    for k, (_, sid, i) in enumerate(rows[:25]):
-        print("%10d %9d %9d %7d %9d  %s..%s  %s..%s" % (
-            sid, s_msg[i], s_ent[i], s_trd[i], s_vol[i],
-            ("%.2f" % (s_pxmin[i] / 1e9)) if s_pxmin[i] else "-", ("%.2f" % (s_pxmax[i] / 1e9)) if s_pxmax[i] else "-",
-            ("%.2f" % (s_l1min[i] / 1e9)) if s_l1min[i] else "-", ("%.2f" % (s_l1max[i] / 1e9)) if s_l1max[i] else "-"))
+    print("\ntop SecurityIDs (securityID symbol msgs entries trades volume trade_px_min..max book_px_min..max):")
+    for k, (_, sid, i) in enumerate(rows[:22]):
+        print("%10d %-12s %8d %8d %6d %8d  %s..%s  %s..%s" % (
+            sid, names.get(sid, "?")[:12], s_msg[i], s_ent[i], s_trd[i], s_vol[i],
+            ("%.2f" % (s_pxmin[i] / 1e9)) if s_pxmin[i] > 0 else "-", ("%.2f" % (s_pxmax[i] / 1e9)) if s_pxmax[i] > 0 else "-",
+            ("%.2f" % (s_l1min[i] / 1e9)) if s_l1min[i] > 0 else "-", ("%.2f" % (s_l1max[i] / 1e9)) if s_l1max[i] > 0 else "-"))
     nz = pt.sum(axis=1)
-    print("\nports -> templates (port: template=count ...):")
-    for a in np.argsort(-nz)[:12]:
+    print("\nports -> templates (port: template=count ...), top 8 ports:")
+    for a in np.argsort(-nz)[:8]:
         if nz[a] == 0:
             continue
         b = np.argsort(-pt[a])[:8]
