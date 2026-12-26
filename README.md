@@ -1,5 +1,7 @@
 # cme-mdp3-lqscan
 
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+
 A single-file scanner for CME Globex **MDP 3.0** pcap captures (Market Data Platform 3.0, SBE
 encoding). It keeps a price-level book per instrument and writes small **per-second liquidity
 aggregates** as CSV, so that a capture of licensed market data never has to leave the machine it
@@ -30,6 +32,7 @@ SLL and SLL2. All four byte-order / timestamp variants of the pcap header are ac
 | `--out DIR` | output directory (default `./lqout`) |
 | `--tag NAME` | prefix of the output files (default: the input file name without extension) |
 | `--ports LO,HI` | keep only UDP destination ports in the inclusive range `LO..HI` (default: all) |
+| `--dedup` | skip entries whose RptSeq was already applied (see "Duplicates") |
 | `--levels N` | book depth to maintain, 1..50 (default 10) |
 | `--secids ID,...` | track only these SecurityIDs; entries for others are counted but not applied |
 | `--names FILE` | CSV with columns `securityID,symbol` (e.g. an earlier `TAG.defs.csv`) used to label `TAG.secid.csv` |
@@ -38,8 +41,10 @@ SLL and SLL2. All four byte-order / timestamp variants of the pcap header are ac
 | `--progress N` | print a progress line every N packets (0 = off) |
 
 Pass `--ports` whenever the capture holds more than the channels you want. Each CME channel is
-sent on its own UDP ports, and the MBO channel of an instrument repeats the trade summary that
-its MBP channel also carries; without a port filter such trades are counted twice.
+sent on its own UDP ports. The A and the B feed of a channel are neighbouring ports (`14310` and
+`14311` in the public sample below), so a range that covers both takes every message of that
+channel twice; the MBO channel of an instrument also repeats the trade summary that its MBP
+channel carries.
 
 ## Output files
 
@@ -75,12 +80,13 @@ Rows are sorted by `sec_epoch`, then `securityID`. Before this rewrite `tw_sprea
 ### `TAG.secid.csv` -- one row per SecurityID
 
 Whole-capture totals per instrument, sorted by `n_msgs` (descending): `securityID`,
-`symbol` (from `--names` or from template 54, else empty), `n_msgs`, `n_entries`, `n_trades`,
-`volume`, `buy_volume`, `sell_volume`, `trade_px_min` / `trade_px_max` / `trade_px_last`
-(prices of New trades), `book_px_min` / `book_px_max` (lowest / highest positive price of any
-bid/offer entry), `first_time_utc` / `last_time_utc` (TransactTime of the first / last message
-for the instrument, with nanoseconds). The trade and book price ranges are what you use to tell
-which contract a SecurityID is when no instrument definition is in the capture.
+`symbol` (from `--names`, else from the template-54 definitions of this capture, else empty),
+`n_msgs`, `n_entries`, `n_trades`, `volume`, `buy_volume`, `sell_volume`,
+`trade_px_min` / `trade_px_max` / `trade_px_last` (prices of New trades), `book_px_min` /
+`book_px_max` (lowest / highest positive price of any bid/offer entry), `first_time_utc` /
+`last_time_utc` (TransactTime of the first / last message for the instrument, with nanoseconds).
+The trade and book price ranges are what you use to tell which contract a SecurityID is when no
+instrument definition is in the capture.
 
 ### `TAG.ports.csv` -- traffic census
 
@@ -91,18 +97,20 @@ much MBO (47) traffic a capture holds.
 
 ### `TAG.defs.csv` -- instrument definitions (template 54)
 
-Written only if the capture contains `MDInstrumentDefinitionFuture54` messages: the last one per
-`securityID` with `symbol`, `group`, `asset`, `maturity` (`YYYY-MM`, or `YYYY-MM-Wnn` for weekly
-contracts), `tick` (MinPriceIncrement), `display_factor`, `contract_multiplier`, `open_interest`,
-`cleared_volume` (empty when null) and `update_action`.
+Written only if the capture contains `MDInstrumentDefinitionFuture54` messages (block length 224
+since schema version 10, 216 before): the last one per `securityID` with `symbol`, `group`,
+`asset`, `maturity` (`YYYY-MM`; `-W1`..`-W5` appended for weekly and `-DD` for dated contracts),
+`tick` (MinPriceIncrement), `display_factor`, `contract_multiplier`, `open_interest`,
+`cleared_volume` and `update_action`. Null values are empty fields.
 
 ### `TAG.run.txt` -- run summary
 
 The same text that is printed: input and settings, wall time, pcap records, UDP packets parsed,
 messages seen (46 entries / 47 skipped / 48 trade entries), framing errors, rows written and
 rows dropped, entries excluded by `--secids`, entries dropped because the 8000-instrument table
-was full, instrument definitions stored, distinct SecurityIDs, event time range, the top 22
-instruments and the port -> template census.
+was full, instrument definitions stored and dropped, duplicate entries seen and skipped,
+RptSeq gaps, distinct SecurityIDs, event time range, the top 22 instruments and the
+port -> template census.
 
 ## How the rows are built
 
@@ -118,19 +126,95 @@ instruments and the port -> template census.
 - `valid_ns` and the spread columns only count time during which both best bid and best offer
   exist. Negative prices are stored, but never count as a valid quote.
 
+## Duplicates, gaps, `--dedup`
+
+Every message for an instrument carries the instrument's next `RptSeq`, and all entries of that
+message share it. When the A and the B feed of a channel end up in one capture, or the capture
+contains retransmissions, the same message appears more than once. By default lqscan applies it
+every time (the output is unchanged from earlier versions) and only counts the repeats.
+
+With `--dedup`, an entry is skipped when its RptSeq is not above the last one applied for that
+instrument -- except a `'J'` book-reset entry, which always passes and starts the sequence over.
+Entries of the *same* message are never mistaken for repeats. A skipped message does not touch
+the book, the counters or the clock.
+
+`RptSeq gaps` in the run summary counts jumps in an instrument's RptSeq between the 46/48
+messages lqscan decodes. A jump means either lost packets or a message of a template lqscan
+does not read (statistics 37/49/50/51 also advance RptSeq); the two cannot be told apart here.
+`0` means the capture is complete for every instrument.
+
 ## Limitations
 
 - **No recovery.** lqscan reads an incremental feed; it does not apply market-recovery snapshots
-  (template 52) and does not detect packet loss. After a gap the affected books can be wrong.
+  (template 52). After a real gap the affected books can be wrong.
 - **Late join.** A capture that does not start with the start-of-day book reset yields
   incomplete books for instruments that were already trading: levels that exist but are not
   touched during the capture never appear. Treat the beginning of such a capture as warm-up.
-- **Duplicates.** If both the A and the B feed of a channel are captured, or the capture
-  contains retransmissions, every message is applied twice.
 - Only explicit bid/offer entries update the book. Implied entries (`E`/`F`), statistics and
   status templates are ignored; `'J'` (book reset) empties the book.
-- One run keeps at most 8000 instruments and 1,200,000 per-second rows; beyond that, entries
-  respectively rows are dropped and counted in `TAG.run.txt`.
+- One run keeps at most 8000 instruments, 8000 instrument definitions and 1,200,000 per-second
+  rows; beyond that, entries, definitions respectively rows are dropped and counted in
+  `TAG.run.txt`.
+
+## What is verified, and what is not
+
+- The byte layouts of templates 46, 48 and 54 follow CME's schema; the template-54 offsets and
+  the template-46 entry stride were cross-checked against real v9 messages that
+  [roq-trading/roq-cme](https://github.com/roq-trading/roq-cme) keeps in its public tests.
+- The test suite decodes synthetic packets only. The public sample below contains nothing but
+  heartbeats. So the book and trade logic has **not** been checked against a live capture inside
+  this repository; do that once on your own data before trusting the numbers.
+- Not verified: whether a weekly RptSeq restart always comes with a `'J'` entry (if it does
+  not, `--dedup` would drop messages until the sequence passes its old maximum); the offsets of
+  the statistics templates that also advance RptSeq; DeleteThru / DeleteFrom / Overlay on real
+  data.
+- No performance figures are given. On small files the wall time is dominated by numba compiling
+  the kernel once (3.6 s with numba against 0.0 s for the fallback on the 760-packet sample).
+
+## Trying it on a public sample
+
+Databento publishes a small free sample of a Globex capture; it is the sample that
+[parthokunda/MDP-Order-Book-Generator](https://github.com/parthokunda/MDP-Order-Book-Generator)
+points at:
+
+```
+curl -O https://sample-pcaps-dl.databento.com/glbx-all/20230716/dc3-glbx-a-20230716T133000.pcap.zst
+python lqscan.py dc3-glbx-a-20230716T133000.pcap.zst --out lqout
+```
+
+It is ten minutes of a Sunday (2023-07-16, from 13:30 UTC) with the market closed: heartbeats
+only (template 12), so it checks the pcap / UDP / SBE framing but not the book logic. Output of
+the run:
+
+```
+lqscan: sample.pcap.zst  linktype=1  nano_ts=True  numba=True  levels=10
+input: sample.pcap.zst
+linktype: 1  nano_timestamps: True  numba: True  levels: 10  ports: all  secids: all  dedup: off
+wall: 3.6 s
+pcap records: 760
+udp packets parsed: 760
+messages seen: 760  (46 book entries: 0, 47 MBO skipped: 0, 48 trade entries: 0)
+framing errors: 0   per-second rows: 0   rows dropped (cap 1200000): 0
+entries excluded by --secids: 0   entries dropped (SecurityID table cap 8000): 0   instrument definitions (54) stored: 0   definitions dropped (cap 8000): 0
+duplicate entries seen (same RptSeq again: A/B feeds or retransmission): 0   skipped by --dedup: 0 (off)   RptSeq gaps (lost messages or templates not decoded): 0
+distinct SecurityIDs tracked: 0
+event time range (UTC): -  ->  2023-07-16 13:39:52.354422685
+
+top SecurityIDs (securityID symbol msgs entries trades volume trade_px_min..max book_px_min..max):
+
+ports -> templates (port: template=count ...), top 8 ports:
+  14460: 12=20
+  14461: 12=20
+  14440: 12=20
+  14441: 12=20
+  14430: 12=20
+  14431: 12=20
+  14384: 12=20
+  14385: 12=20
+```
+
+(The file was renamed to `sample.pcap.zst` for this transcript; `lqout/sample.ports.csv` lists
+38 ports with 20 heartbeats each, 18 A/B pairs such as `14310`/`14311` among them.)
 
 ## Format reference
 
