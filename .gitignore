@@ -1,0 +1,36 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+build/
+dist/
+
+# Virtual envs
+.venv/
+venv/
+env/
+
+# Test / lint caches
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.coverage
+htmlcov/
+
+# Output of a run (small aggregates; rebuilt from the capture at any time)
+lqout/
+
+# Market data captures are licensed CME data and must never be committed.
+# The tests build their own synthetic packets, so the repository needs no capture files.
+*.pcap
+*.pcap.gz
+*.pcap.zst
+*.pcapng
+
+# Editors
+.vscode/
+.idea/
+*.swp
+*.swo
+.DS_Store
