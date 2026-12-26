@@ -12,8 +12,9 @@ import sys
 
 import pytest
 
-from mdp_synth import (NS, T0, SID, AGGRESSOR_BUY, AGGRESSOR_SELL, CHANGE, DELETE, DELETE_FROM, DELETE_THRU,
-                       NEW, NO_AGGRESSOR, OFFER, book, capture, entry46, entry48, mdp_packet, message, trades, two_sided)
+from mdp_synth import (NS, T0, SID, I32NULL, I64NULL, AGGRESSOR_BUY, AGGRESSOR_SELL, CHANGE, DELETE, DELETE_FROM, DELETE_THRU,
+                       NEW, NO_AGGRESSOR, OFFER, RESET, book, capture, entry46, entry48, frame, mdp_packet, message,
+                       message54, trades, two_sided)
 
 SEC0 = 1700000000                      # T0 in whole seconds (2023-11-14 22:13:20 UTC)
 OTHER = 2002                           # a second made-up SecurityID
@@ -241,3 +242,116 @@ def test_cli_entry_point(tmp_path):
     assert bad.returncode == 2 and "not a pcap file" in bad.stderr
     pcapng = call("-", "--out", str(out), data=struct.pack("<I", 0x0A0D0D0A) + bytes(64))
     assert pcapng.returncode == 2 and "pcapng is not supported" in pcapng.stderr
+    assert "--dedup" in helped.stdout
+
+
+# ------------------------------------------------------------------ duplicates, gaps (RptSeq)
+def duplicated_capture():
+    """One instrument's messages, with the quote message and the trade message each captured twice
+    (as happens when the A and the B feed of a channel end up in the same file)."""
+    quote = two_sided(T0)                                                   # RptSeq 1, two entries
+    resize = book(T0 + NS, entry46(100.0, 12, action=CHANGE, rptseq=2))      # RptSeq 2
+    trade = trades(T0 + 2 * NS, entry48(100.5, 3, aggressor=AGGRESSOR_BUY, trade_id=74, rptseq=3),      # low byte 74 == 'J'
+                   entry48(100.5, 2, aggressor=AGGRESSOR_SELL, trade_id=330, rptseq=3))  # 330 = 0x14A, low byte 74
+    return capture(pkt(T0, quote), pkt(T0 + NS, resize, seq=2),
+                   pkt(T0 + 3 * NS // 2, quote, seq=3),                       # the quote message again
+                   pkt(T0 + 2 * NS, trade, seq=4),
+                   pkt(T0 + 5 * NS // 2, trade, seq=5))                       # the trade message again
+
+
+def test_duplicates_are_counted_but_still_applied_by_default(run):
+    r = run(duplicated_capture())
+    assert "duplicate entries seen (same RptSeq again: A/B feeds or retransmission): 4   skipped by --dedup: 0 (off)   RptSeq gaps (lost messages or templates not decoded): 0" in r.run
+    assert [row["n_msgs"] for row in r.rows_for(SID)] == ["1", "2", "2"]     # quote | resize + replay | trade + replay
+    assert r.row(SEC0 + 2, SID)["n_trades"] == "4"                            # both trades applied twice
+    assert r.secid[0]["n_msgs"] == "5"
+
+
+def test_dedup_skips_entries_whose_rptseq_was_already_applied(run):
+    r = run(duplicated_capture(), "--dedup")
+    assert "dedup: on" in r.run
+    assert "duplicate entries seen (same RptSeq again: A/B feeds or retransmission): 4   skipped by --dedup: 4   RptSeq gaps (lost messages or templates not decoded): 0" in r.run
+    rows = r.rows_for(SID)
+    assert [row["n_msgs"] for row in rows] == ["1", "1", "1"]
+    assert [row["n_entries"] for row in rows] == ["2", "1", "0"]              # both entries of one message share its RptSeq
+    assert (rows[2]["n_trades"], rows[2]["volume"], rows[2]["buy_volume"], rows[2]["sell_volume"]) == ("2", "5", "3", "2")
+    assert (rows[1]["bid1_sz"], rows[1]["valid_ns"], rows[1]["tw_spread"]) == ("12", "1000000000", "1")   # clock not moved back
+    assert r.secid[0]["n_trades"] == "2"
+
+
+def test_rptseq_gap_is_counted_and_is_not_a_duplicate(run):
+    pcap = capture(pkt(T0, two_sided(T0)), pkt(T0 + NS, book(T0 + NS, entry46(100.0, 12, action=CHANGE, rptseq=4)), seq=2))
+    r = run(pcap, "--dedup")
+    assert "skipped by --dedup: 0   RptSeq gaps (lost messages or templates not decoded): 1" in r.run   # 2 and 3 never arrived; 4 is applied
+    assert r.row(SEC0 + 1, SID)["bid1_sz"] == "12"
+
+
+def test_book_reset_starts_the_sequence_over_and_only_that_does(run):
+    """After a weekly reset the RptSeq starts again at 1 with a 'J' book-reset entry.  Only that entry
+    restarts the sequence; any other RptSeq at or below the last one is a replay, RptSeq 1 included."""
+    pcap = capture(
+        pkt(T0, two_sided(T0)),
+        pkt(T0 + NS, book(T0 + NS, entry46(100.0, 12, action=CHANGE, rptseq=2)), seq=2),
+        pkt(T0 + 2 * NS, book(T0 + 2 * NS, entry46(0, 0, etype=RESET, rptseq=1)), seq=3),           # book reset, RptSeq starts over
+        pkt(T0 + 2 * NS, book(T0 + 2 * NS, entry46(99.0, 7, rptseq=2)), seq=4),
+        pkt(T0 + 3 * NS, trades(T0 + 3 * NS, entry48(98.0, 1, aggressor=AGGRESSOR_BUY, rptseq=1)), seq=5))   # a replay: skipped
+    r = run(pcap, "--dedup")
+    assert "duplicate entries seen (same RptSeq again: A/B feeds or retransmission): 1   skipped by --dedup: 1   RptSeq gaps" in r.run
+    assert "RptSeq gaps (lost messages or templates not decoded): 0" in r.run
+    rows = r.rows_for(SID)
+    assert (rows[2]["bid1_px"], rows[2]["bid1_sz"], rows[2]["ask1_px"]) == ("99.0", "7", "")     # old ask gone, new bid in
+    assert len(rows) == 3                                                             # the skipped message leaves no row
+    assert "messages seen: 5" in r.run
+
+
+# ------------------------------------------------------------------ chunking
+def test_message_counter_survives_chunk_boundaries(run, monkeypatch):
+    """The message counter used to restart with every 64 MiB chunk, so the first message of a new
+    chunk could pass for one already counted.  Cut right after the first record."""
+    packets = [pkt(T0, two_sided(T0)),
+               pkt(T0 + NS, book(T0 + NS, entry46(100.0, 12, action=CHANGE, rptseq=2)), seq=2),
+               pkt(T0 + 2 * NS, book(T0 + 2 * NS, entry46(100.0, 13, action=CHANGE, rptseq=3)), seq=3)]
+    monkeypatch.setattr(run.module, "CHUNK", 24 + 16 + len(frame(packets[0][1])))   # file header + exactly one record
+    r = run(capture(*packets))
+    assert [row["n_msgs"] for row in r.rows_for(SID)] == ["1", "1", "1"]
+    assert r.secid[0]["n_msgs"] == "3"
+
+
+# ------------------------------------------------------------------ instrument definitions (54)
+@pytest.mark.parametrize("block,version", [(224, 13), (216, 9)])
+def test_instrument_definition_fields_and_maturity(run, block, version):
+    msg = message54(symbol="ZZZ6", group="ZZ", asset="ZZ", year=2026, month=12, tick=0.25, display_factor=1.0,
+                    multiplier=50, open_interest=123456, cleared=789, block=block, version=version)
+    r = run(capture(pkt(T0, msg), pkt(T0 + NS, two_sided(T0 + NS), seq=2)))
+    assert "instrument definitions (54) stored: 1" in r.run
+    assert len(r.defs) == 1
+    d = r.defs[0]
+    assert (d["securityID"], d["symbol"], d["group"], d["asset"], d["maturity"]) == (str(SID), "ZZZ6", "ZZ", "ZZ", "2026-12")
+    assert (d["tick"], d["display_factor"], d["contract_multiplier"], d["open_interest"], d["cleared_volume"]) == (
+        "0.25", "1.0", "50", "123456", "789")
+    assert (d["update_action"], r.secid[0]["symbol"]) == ("65", "ZZZ6")      # 'A' = Add; the definition labels secid.csv
+
+
+def test_maturity_of_weekly_and_dated_contracts(run):
+    r = run(capture(pkt(T0, message54(sid=SID, month=11, week=3), message54(sid=OTHER, month=12, day=15))))
+    assert {d["securityID"]: d["maturity"] for d in r.defs} == {str(SID): "2026-11-W3", str(OTHER): "2026-12-15"}
+
+
+def test_last_instrument_definition_per_security_wins(run):
+    r = run(capture(pkt(T0, message54(symbol="OLDZ6"), message54(symbol="NEWZ6", update_action="M", open_interest=42))))
+    assert [(d["symbol"], d["open_interest"], d["update_action"]) for d in r.defs] == [("NEWZ6", "42", "77")]
+
+
+def test_null_fields_of_an_instrument_definition_are_empty(run):
+    msg = message54(multiplier=I32NULL, tick=I64NULL, display_factor=I64NULL)
+    d = run(capture(pkt(T0, msg))).defs[0]
+    assert (d["tick"], d["display_factor"], d["contract_multiplier"], d["open_interest"], d["cleared_volume"]) == ("", "", "", "", "")
+
+
+def test_full_definition_table_drops_rows_and_says_so(run):
+    defs = [message54(sid=s) for s in range(1, 8002)]                        # one more than DEFMAX
+    chunks = [defs[i:i + 200] for i in range(0, len(defs), 200)]
+    packets = [(T0 + k, mdp_packet(k + 1, T0 + k, *c)) for k, c in enumerate(chunks)]   # one packet per 200 definitions
+    r = run(capture(*packets))
+    assert "instrument definitions (54) stored: 8000   definitions dropped (cap 8000): 1" in r.run
+    assert len(r.defs) == 8000

@@ -98,4 +98,6 @@ def run(lq, monkeypatch, tmp_path):
         monkeypatch.setattr(sys, "argv", argv + list(extra))
         rc = lq.main()
         return Result(rc, out, tag)
+
+    _run.module = lq                    # for tests that need to patch a module constant (e.g. CHUNK)
     return _run

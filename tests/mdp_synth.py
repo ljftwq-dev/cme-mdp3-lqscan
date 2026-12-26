@@ -21,8 +21,9 @@ NO_AGGRESSOR, AGGRESSOR_BUY, AGGRESSOR_SELL = 0, 1, 2
 
 
 def price(px):
-    """float price -> PRICE mantissa (units of 1e-9)."""
-    return round(px * 1e9)
+    """float price -> PRICE mantissa (units of 1e-9).  An int of 2**53 or more is taken to be a mantissa
+    already, which is how the null sentinels (I64NULL) are passed through."""
+    return px if isinstance(px, int) and px >= 1 << 53 else round(px * 1e9)
 
 
 def entry46(px, sz, sid=SID, level=1, action=NEW, etype=BID, rptseq=1):
@@ -49,11 +50,12 @@ def trades(t, *entries, mei=0):
     return message(48, t, entries, mei)
 
 
-def message54(sid=SID, symbol="ZZZ6", group="ZZ", asset="ZZ", year=2026, month=12,
+def message54(sid=SID, symbol="ZZZ6", group="ZZ", asset="ZZ", year=2026, month=12, day=0xFF, week=0xFF,
               tick=0.25, display_factor=1.0, multiplier=50, open_interest=I32NULL, cleared=I32NULL,
               update_action="A", block=224, version=13):
     """MDInstrumentDefinitionFuture54 (root block 224 bytes, 216 before schema v10) followed by an
-    empty NoEvents group.  Only the fields lqscan reads are filled in; the rest stay null/zero."""
+    empty NoEvents group.  Only the fields lqscan reads are filled in; the rest stay null/zero.
+    day / week: 1..31 respectively 1..5 for a dated / weekly contract, 0xFF (none) for a monthly one."""
     b = bytearray(block)
     struct.pack_into("<I", b, 1, 1)                               # TotNumReports
     b[5] = ord(update_action)                                    # SecurityUpdateAction
@@ -68,7 +70,7 @@ def message54(sid=SID, symbol="ZZZ6", group="ZZ", asset="ZZ", year=2026, month=1
     struct.pack_into("<i", b, 55, sid)                           # SecurityID
     b[59:65] = b"FUT\0\0\0"                                      # SecurityType
     b[65:71] = b"FXXXXX"                                         # CFICode
-    struct.pack_into("<HBBB", b, 71, year, month, 0xFF, 0xFF)    # MaturityMonthYear (day/week null)
+    struct.pack_into("<HBBB", b, 71, year, month, day, week)     # MaturityMonthYear
     b[76:79] = b"USD"                                            # Currency
     b[82] = ord("F")                                             # MatchAlgorithm
     struct.pack_into("<II", b, 83, 1, 999)                       # MinTradeVol, MaxTradeVol
