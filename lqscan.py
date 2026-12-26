@@ -13,13 +13,16 @@ Usage (on the lab VM, inside the venv):
     zstd -dc FILE.pcap.zst | python lqscan.py -                     # if zstandard is missing
 
 Outputs (CSV) in --out:
-    TAG.sec1.csv    one row per (second, SecurityID): message/entry/trade counts, volume,
-                    last top-of-book quote, depth sums, time-weighted spread, validity
+    TAG.sec1.csv    one row per (second, SecurityID) *that has at least one message*: message/
+                    entry/trade counts, volume, last top-of-book quote, depth sums,
+                    time-weighted spread, validity.  Seconds without messages produce no row.
     TAG.secid.csv   per-SecurityID summary (trade price range etc. -> identify the contract)
     TAG.ports.csv   packet counts by (UDP dst port, template id)
-    TAG.run.txt     run summary
+    TAG.defs.csv    instrument definitions (template 54), last one per SecurityID, if any
+    TAG.run.txt     run summary (see README for every column and its units)
 
 Layout facts (templates_FixBinary.xml, schema id=1 version=13, little endian):
+    Packet header (12 bytes): SequenceNumber u32 @0, SendingTime u64 @4 (ns since epoch)
     MsgSize u16 | blockLength u16, templateId u16, schemaId u16, version u16
     46/48 root (11 bytes): TransactTime u64 @0, MatchEventIndicator u8 @8, pad 2
     NoMDEntries: blockLength u16 (=32), numInGroup u8, then num x 32-byte entries
@@ -27,6 +30,7 @@ Layout facts (templates_FixBinary.xml, schema id=1 version=13, little endian):
               Level u8@24, Action u8@25, EntryType u8@26 (char), TradeableSize i32@27
     48 entry: Px i64@0, Size i32@8, SecurityID i32@12, RptSeq u32@16, NOrders i32@20,
               AggressorSide u8@24 (1 buy, 2 sell), Action u8@25, TradeID u32@26
+    54 root (224 bytes, 216 before schema v10): see store_def for the offsets that are read
     MDUpdateAction: 0 New, 1 Change, 2 Delete, 3 DeleteThru, 4 DeleteFrom, 5 Overlay
     EntryType (book): '0' bid, '1' offer, 'J' book reset, E/F implied, w/x market best
 """
@@ -270,7 +274,9 @@ def write_row(i, sid, cur_sec, acc_msg, acc_ent, acc_trd, acc_vol, acc_bvol, acc
 def tick(i, sid, t, cur_sec, t_prev, cur_spread, two_sided, acc_valid, acc_tw,
          acc_msg, acc_ent, acc_trd, acc_vol, acc_bvol, acc_svol, acc_l1,
          bpx, bsz, apx, asz, R, RF, nrow, cnt):
-    """Advance the clock of instrument i to time t (ns). Returns nothing."""
+    """Advance the clock of instrument i to time t (ns). Returns nothing.
+    cur_spread is in 1e-9 price units and dt in ns, so spread * dt * 1e-18 is price * seconds;
+    acc_tw accumulates exactly that (the time-weighted spread)."""
     s = t // NS
     if cur_sec[i] < 0:
         cur_sec[i] = s
@@ -281,7 +287,7 @@ def tick(i, sid, t, cur_sec, t_prev, cur_spread, two_sided, acc_valid, acc_tw,
         dt = (cur_sec[i] + 1) * NS - t_prev[i]
         if dt > 0 and two_sided[i] != 0:
             acc_valid[i] += dt
-            acc_tw[i] += float(cur_spread[i]) * float(dt) * 1e-3
+            acc_tw[i] += float(cur_spread[i]) * float(dt) * 1e-18
         write_row(i, sid, cur_sec, acc_msg, acc_ent, acc_trd, acc_vol, acc_bvol, acc_svol,
                   acc_valid, acc_tw, acc_l1, bpx, bsz, apx, asz, R, RF, nrow, cnt)
         cur_sec[i] = s
@@ -291,7 +297,7 @@ def tick(i, sid, t, cur_sec, t_prev, cur_spread, two_sided, acc_valid, acc_tw,
     dt = t - t_prev[i]
     if dt > 0 and two_sided[i] != 0:
         acc_valid[i] += dt
-        acc_tw[i] += float(cur_spread[i]) * float(dt) * 1e-3
+        acc_tw[i] += float(cur_spread[i]) * float(dt) * 1e-18
     t_prev[i] = t
 
 
@@ -399,6 +405,8 @@ def scan_chunk(buf, roff, rlen, linktype, port_lo, port_hi,
                     i = get_idx(hkey, hval, nsec, sid, keep, kn)
                     if i == -2:
                         cnt[8] += 1                  # entry excluded by --secids
+                    elif i == -1:
+                        cnt[10] += 1                 # SecurityID table full: entry dropped
                     if i >= 0:
                         if s_tfirst[i] == 0 or t < s_tfirst[i]:
                             s_tfirst[i] = t
@@ -490,10 +498,12 @@ def flush_end(cur_sec, t_prev, cur_spread, two_sided, acc_msg, acc_ent, acc_trd,
             if sid > 2147483647:
                 sid -= 4294967296
             if cur_sec[i] >= 0:
-                dt = t_end[0] - t_prev[i]
+                # the last row covers its own second only: stop at the second boundary, or at
+                # the last packet seen (SendingTime), whichever comes first
+                dt = min(t_end[0], (cur_sec[i] + 1) * NS) - t_prev[i]
                 if dt > 0 and two_sided[i] != 0:
                     acc_valid[i] += dt
-                    acc_tw[i] += float(cur_spread[i]) * float(dt) * 1e-3
+                    acc_tw[i] += float(cur_spread[i]) * float(dt) * 1e-18
                 write_row(i, sid, cur_sec, acc_msg, acc_ent, acc_trd, acc_vol, acc_bvol, acc_svol,
                           acc_valid, acc_tw, acc_l1, bpx, bsz, apx, asz, R, RF, nrow, cnt)
 
@@ -531,7 +541,7 @@ def main():
     ap.add_argument("input", help="pcap / pcap.zst / pcap.gz file, or '-' for stdin")
     ap.add_argument("--out", default="lqout", help="output directory (default ./lqout)")
     ap.add_argument("--tag", default="", help="prefix for output files (default: input file name)")
-    ap.add_argument("--ports", default="", help="comma list of UDP dst ports to keep (default all)")
+    ap.add_argument("--ports", default="", help="UDP destination ports to keep, as LO,HI (inclusive range; default all)")
     ap.add_argument("--levels", type=int, default=10, help="book depth to maintain (default 10)")
     ap.add_argument("--max-packets", type=int, default=0, help="stop after N pcap records (smoke test)")
     ap.add_argument("--max-seconds", type=float, default=0, help="wall-clock safety limit")
@@ -547,13 +557,13 @@ def main():
         return 2
     magic = hdr[:4]
     if magic == bytes.fromhex("d4c3b2a1"):
-        endian, nano, kind = "<", False, "pcap"
+        endian, nano = "<", False
     elif magic == bytes.fromhex("a1b2c3d4"):
-        endian, nano, kind = ">", False, "pcap"
+        endian, nano = ">", False
     elif magic == bytes.fromhex("4d3cb2a1"):
-        endian, nano, kind = "<", True, "pcap"
-    elif magic == bytes.from_hex("a1b23c4d"):
-        endian, nano, kind = ">", True, "pcap"
+        endian, nano = "<", True
+    elif magic == bytes.fromhex("a1b23c4d"):
+        endian, nano = ">", True
     elif magic == bytes.fromhex("0a0d0d0a"):
         sys.stderr.write("pcapng is not supported; convert with: editcap -F pcap in.pcapng out.pcap\n")
         return 2
@@ -594,7 +604,7 @@ def main():
     R, RF, nrow = i64a(MAXROWS, NCOL), f64a(MAXROWS, 1), i64a(1)
     s_msg, s_ent, s_trd, s_vol, s_bvol, s_svol = (i64a(MAXSEC) for _ in range(6))
     s_pxmin, s_pxmax, s_pxlast, s_tfirst, s_tlast, s_l1min, s_l1max = (i64a(MAXSEC) for _ in range(7))
-    pt, cnt, t_end = i64a(1000, 256), i64a(10), i64a(1)
+    pt, cnt, t_end = i64a(1000, 256), i64a(11), i64a(1)
     dsym, dgrp, dasset = u8a(DEFMAX, 20), u8a(DEFMAX, 6), u8a(DEFMAX, 6)
     dnum, nd = i64a(DEFMAX, 10), i64a(1)
 
@@ -677,14 +687,16 @@ def main():
         order = np.lexsort((R[:nrow[0], C_SID], R[:nrow[0], C_SEC]))
         for r in order:
             v = R[r]
-            tw = RF[r, 0]
+            tw = RF[r, 0]                      # price * seconds
             valid = v[C_VALID]
-            avg = (tw * 1e3 / valid / 1e9) if valid > 0 else ""
+            avg = (tw * 1e9 / valid) if valid > 0 else ""          # price
+            bp, ap = v[C_B1P], v[C_A1P]
             wr.writerow([time.strftime("%Y-%m-%d %H:%M:%S", time.gmtime(int(v[C_SEC]))), int(v[C_SEC]),
                          int(v[C_SID]), int(v[C_MSG]), int(v[C_ENT]), int(v[C_TRD]), int(v[C_VOL]),
                          int(v[C_BVOL]), int(v[C_SVOL]),
-                         v[C_B1P] / 1e9, v[C_A1P] / 1e9, int(v[C_B1S]), int(v[C_A1S]),
-                         int(v[C_DB]), int(v[C_DA]), int(valid), ("%.6g" % (tw * 1e3 / 1e9)) if valid > 0 else "",
+                         bp / 1e9 if bp != 0 else "", ap / 1e9 if ap != 0 else "",   # empty side -> empty field
+                         int(v[C_B1S]), int(v[C_A1S]),
+                         int(v[C_DB]), int(v[C_DA]), int(valid), ("%.6g" % tw) if valid > 0 else "",
                          ("%.6g" % avg) if valid > 0 else "", int(v[C_L1])])
     with w("secid.csv") as f:
         wr = csv.writer(f)
@@ -753,7 +765,8 @@ def main():
         "udp packets parsed: %d" % cnt[1],
         "messages seen: %d  (46 book entries: %d, 47 MBO skipped: %d, 48 trade entries: %d)" % (cnt[2], cnt[3], cnt[4], cnt[5]),
         "framing errors: %d   per-second rows: %d   rows dropped (cap %d): %d" % (cnt[6], nrow[0], MAXROWS, cnt[7]),
-        "entries excluded by --secids: %d   instrument definitions (54) stored: %d" % (cnt[8], cnt[9]),
+        "entries excluded by --secids: %d   entries dropped (SecurityID table cap %d): %d   instrument definitions (54) stored: %d"
+        % (cnt[8], MAXSEC, cnt[10], cnt[9]),
         "distinct SecurityIDs tracked: %d" % nsec[0],
         "event time range (UTC): %s  ->  %s" % (fmt_time(int(tf.min()) if len(tf) else 0), fmt_time(int(t_end[0]))),
     ]
