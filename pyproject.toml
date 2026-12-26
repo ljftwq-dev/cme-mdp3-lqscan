@@ -1,0 +1,12 @@
+# Tool configuration only -- lqscan.py stays a single-file script that is run in place,
+# there is nothing to build or install from this file.
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["tests"]
+
+[tool.ruff.lint]
+# the classic ruff defaults, pinned so that a newer ruff does not silently widen what CI enforces
+select = ["E4", "E7", "E9", "F"]
+# lqscan.py builds its state arrays through three one-line lambdas (i64a/f64a/u8a); that is intentional
+ignore = ["E731"]
