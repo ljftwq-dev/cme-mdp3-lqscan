@@ -8,9 +8,12 @@ per security and emits SMALL aggregates only (per-second per-instrument rows), s
 raw market data ever leaves the VM.
 
 Usage (on the lab VM, inside the venv):
-    python lqscan.py FILE.pcap.zst [--out DIR] [--tag NAME] [--ports 14310,14312]
+    python lqscan.py FILE.pcap.zst [--out DIR] [--tag NAME] [--ports LO,HI] [--dedup]
     python lqscan.py -                       < FILE.pcap.zst        # stdin
     zstd -dc FILE.pcap.zst | python lqscan.py -                     # if zstandard is missing
+    --ports takes an inclusive range: the A and B feeds of a channel sit on neighbouring ports
+    (e.g. 14310 and 14311), so a range that covers both counts every message twice unless --dedup
+    is given.  --dedup skips entries whose RptSeq was already applied; without it they are counted.
 
 Outputs (CSV) in --out:
     TAG.sec1.csv    one row per (second, SecurityID) *that has at least one message*: message/
@@ -139,7 +142,8 @@ def get_idx(hkey, hval, nsec, sid, keep, kn):
 
 @_njit
 def store_def(m, buf, dsym, dgrp, dasset, dnum, nd):
-    """Template 54 (MDInstrumentDefinitionFuture54): root blockLength 224 at m+10."""
+    """Template 54 (MDInstrumentDefinitionFuture54): root block at m+10 (224 bytes; 216 before
+    schema v10 -- every offset read here is below 216, so both lengths decode the same way)."""
     r = nd[0]
     if r >= dsym.shape[0]:
         return
@@ -153,9 +157,10 @@ def store_def(m, buf, dsym, dgrp, dasset, dnum, nd):
         c = int(buf[b + 29 + j])
         dasset[r, j] = c if 32 <= c < 127 else 0
     dnum[r, 0] = i32(buf, b + 55)              # SecurityID
-    dnum[r, 1] = int(buf[b + 71])              # MaturityMonthYear: year (offset from 2000 or full)
-    dnum[r, 2] = int(buf[b + 72])              # month
-    dnum[r, 3] = int(buf[b + 73])              # day (0 = none)
+    dnum[r, 1] = u16(buf, b + 71)              # MaturityMonthYear: YEAR u16 (full year, e.g. 2026)
+    dnum[r, 2] = int(buf[b + 73])              # month (1..12)
+    dnum[r, 3] = int(buf[b + 74])              # day (1..31, 255 = none)
+    dnum[r, 10] = int(buf[b + 75])             # week (1..5 for weekly contracts, 255 = none)
     dnum[r, 4] = i64(buf, b + 91)              # MinPriceIncrement mantissa (1e-9)
     dnum[r, 5] = i64(buf, b + 99)              # DisplayFactor mantissa (1e-9)
     dnum[r, 6] = i32(buf, b + 199)             # ContractMultiplier
@@ -322,9 +327,9 @@ def scan_chunk(buf, roff, rlen, linktype, port_lo, port_hi,
                R, RF, nrow,
                s_msg, s_ent, s_trd, s_vol, s_bvol, s_svol, s_pxmin, s_pxmax, s_pxlast,
                s_tfirst, s_tlast, s_l1min, s_l1max,
-               pt, cnt, t_end,
+               pt, cnt, t_end, msgn, last_seq, seq_msg, dedup,
                keep, kn, dsym, dgrp, dasset, dnum, nd):
-    msgno = 0
+    msgno = msgn[0]                          # message counter, carried across chunks (see the end)
     for r in range(roff.shape[0]):
         cnt[0] += 1
         o = roff[r]
@@ -397,8 +402,6 @@ def scan_chunk(buf, roff, rlen, linktype, port_lo, port_hi,
                     break
                 t = u64(buf, m + 10)           # TransactTime
                 msgno += 1
-                if msgno >= 2000000000:
-                    msgno = 1
                 e = m + 24
                 for k in range(ne):
                     sid = i32(buf, e + 12)
@@ -408,6 +411,33 @@ def scan_chunk(buf, roff, rlen, linktype, port_lo, port_hi,
                     elif i == -1:
                         cnt[10] += 1                 # SecurityID table full: entry dropped
                     if i >= 0:
+                        # ---- RptSeq bookkeeping: every message for an instrument carries the next RptSeq,
+                        # and all of its entries share it.  A RptSeq at or below the last applied one is
+                        # the same message again (A and B feeds captured together, or a retransmission);
+                        # 'J' book resets always pass and start the sequence over.  seq_msg holds the
+                        # message number that set last_seq (negated if that copy was a duplicate), which
+                        # is how "next entry of this message" is told from "old message".
+                        dup = 0
+                        if seq_msg[i] == -msgno:
+                            dup = 1                  # later entry of a message already judged a duplicate
+                        elif seq_msg[i] != msgno:    # first entry for this instrument in this message
+                            et = int(buf[e + 26])
+                            rs = u32(buf, e + 16)
+                            ls = last_seq[i]
+                            if ls > 0 and rs <= ls and not (tmpl == 46 and et == 74):
+                                dup = 1              # the same message again ('J' resets: template 46 only --
+                                                     # byte 26 of a trade entry is the low byte of its TradeID)
+                            else:
+                                if ls > 0 and rs > ls + 1:
+                                    cnt[13] += 1     # RptSeq gap: messages for this instrument were missed
+                                last_seq[i] = rs
+                            seq_msg[i] = -msgno if dup else msgno
+                        if dup:
+                            cnt[11] += 1             # duplicate entry seen
+                            if dedup:
+                                cnt[12] += 1         # ... and skipped (--dedup)
+                                e += 32
+                                continue
                         if s_tfirst[i] == 0 or t < s_tfirst[i]:
                             s_tfirst[i] = t
                         if t > s_tlast[i]:
@@ -479,12 +509,17 @@ def scan_chunk(buf, roff, rlen, linktype, port_lo, port_hi,
             elif tmpl == 47:
                 cnt[4] += 1
             elif tmpl == 54:
-                if m + 234 <= pend and u16(buf, m + 2) == 224:
-                    store_def(m, buf, dsym, dgrp, dasset, dnum, nd)
-                    cnt[9] += 1
+                blk = u16(buf, m + 2)
+                if blk >= 216 and m + 10 + blk <= pend:     # 224 since schema v10, 216 before
+                    if nd[0] < dsym.shape[0]:
+                        store_def(m, buf, dsym, dgrp, dasset, dnum, nd)
+                        cnt[9] += 1
+                    else:
+                        cnt[14] += 1                        # definition table full: row dropped
             m += size
         # end messages
     # end packets
+    msgn[0] = msgno
 
 
 @_njit
@@ -548,6 +583,9 @@ def main():
     ap.add_argument("--progress", type=int, default=250000, help="print progress every N packets (0=off)")
     ap.add_argument("--secids", default="", help="comma list of SecurityIDs to track (others are only counted)")
     ap.add_argument("--names", default="", help="CSV with columns securityID,symbol (e.g. a previous TAG.defs.csv) for labels")
+    ap.add_argument("--dedup", action="store_true",
+                    help="skip entries whose RptSeq was already applied (same message seen on the A and B feed, "
+                         "or retransmitted); without it duplicates are only counted")
     args = ap.parse_args()
 
     fh, raw_name = open_input(args.input)
@@ -604,9 +642,10 @@ def main():
     R, RF, nrow = i64a(MAXROWS, NCOL), f64a(MAXROWS, 1), i64a(1)
     s_msg, s_ent, s_trd, s_vol, s_bvol, s_svol = (i64a(MAXSEC) for _ in range(6))
     s_pxmin, s_pxmax, s_pxlast, s_tfirst, s_tlast, s_l1min, s_l1max = (i64a(MAXSEC) for _ in range(7))
-    pt, cnt, t_end = i64a(1000, 256), i64a(11), i64a(1)
+    pt, cnt, t_end = i64a(1000, 256), i64a(15), i64a(1)
     dsym, dgrp, dasset = u8a(DEFMAX, 20), u8a(DEFMAX, 6), u8a(DEFMAX, 6)
-    dnum, nd = i64a(DEFMAX, 10), i64a(1)
+    dnum, nd = i64a(DEFMAX, 11), i64a(1)
+    msgn, last_seq, seq_msg = i64a(1), i64a(MAXSEC), i64a(MAXSEC)      # message counter, RptSeq dedup state
 
     t0 = time.time()
     total = 0
@@ -649,7 +688,7 @@ def main():
                        R, RF, nrow,
                        s_msg, s_ent, s_trd, s_vol, s_bvol, s_svol, s_pxmin, s_pxmax, s_pxlast,
                        s_tfirst, s_tlast, s_l1min, s_l1max,
-                       pt, cnt, t_end,
+                       pt, cnt, t_end, msgn, last_seq, seq_msg, 1 if args.dedup else 0,
                        keep, keep.shape[0], dsym, dgrp, dasset, dnum, nd)
             total += len(offs)
             del arr
@@ -698,6 +737,41 @@ def main():
                          int(v[C_B1S]), int(v[C_A1S]),
                          int(v[C_DB]), int(v[C_DA]), int(valid), ("%.6g" % tw) if valid > 0 else "",
                          ("%.6g" % avg) if valid > 0 else "", int(v[C_L1])])
+    # ---- instrument definitions (template 54): keep the last row per SecurityID.  Done before
+    # TAG.secid.csv is written so that the symbols found in this capture label that file too
+    # (labels given with --names still win).
+    def def_txt(arr, r):
+        s = bytes(int(c) for c in arr[r]).split(b"\x00")[0]
+        return s.decode("ascii", "replace").strip()
+    defs = {}
+    for r in range(int(nd[0])):
+        v = dnum[r]
+        if v[0] <= 0:
+            continue
+        # MaturityMonthYear: YEAR u16, month u8, day u8 (255 = none), week u8 (255 = none)
+        mmy = "%04d-%02d" % (int(v[1]), int(v[2]))
+        if v[10] != 255:
+            mmy += "-W%d" % int(v[10])
+        elif v[3] != 255:
+            mmy += "-%02d" % int(v[3])
+        defs[int(v[0])] = {
+            "securityID": int(v[0]), "symbol": def_txt(dsym, r), "group": def_txt(dgrp, r), "asset": def_txt(dasset, r),
+            "maturity": mmy, "tick": (v[4] / 1e9) if v[4] and v[4] != I64NULL else "",
+            "display_factor": (v[5] / 1e9) if v[5] and v[5] != I64NULL else "",
+            "contract_multiplier": int(v[6]) if v[6] != I32NULL else "",
+            "open_interest": int(v[7]) if v[7] != I32NULL else "",
+            "cleared_volume": int(v[8]) if v[8] != I32NULL else "", "update_action": int(v[9]),
+        }
+    for sid, d in defs.items():
+        names.setdefault(sid, d["symbol"])
+    if defs:
+        with w("defs.csv") as f:
+            wr = csv.DictWriter(f, fieldnames=["securityID", "symbol", "group", "asset", "maturity", "tick", "display_factor",
+                                               "contract_multiplier", "open_interest", "cleared_volume", "update_action"])
+            wr.writeheader()
+            for sid in sorted(defs):
+                wr.writerow(defs[sid])
+
     with w("secid.csv") as f:
         wr = csv.writer(f)
         wr.writerow(["securityID", "symbol", "n_msgs", "n_entries", "n_trades", "volume", "buy_volume", "sell_volume",
@@ -726,47 +800,22 @@ def main():
         for (a, b) in nz:
             wr.writerow([int(a) + 14000 if int(a) != 999 else 99999, int(b), int(pt[a, b])])
 
-    # ---- instrument definitions (template 54): keep the last row per SecurityID
-    def def_txt(arr, r):
-        s = bytes(int(c) for c in arr[r]).split(b"\x00")[0]
-        return s.decode("ascii", "replace").strip()
-    defs = {}
-    for r in range(int(nd[0])):
-        v = dnum[r]
-        if v[0] <= 0:
-            continue
-        yr = int(v[1])
-        yr = yr + 2000 if yr < 100 else yr
-        mmy = "%04d-%02d" % (yr, int(v[2])) + ("-W%d" % int(v[3]) if 20 <= int(v[3]) <= 30 else "")
-        defs[int(v[0])] = {
-            "securityID": int(v[0]), "symbol": def_txt(dsym, r), "group": def_txt(dgrp, r), "asset": def_txt(dasset, r),
-            "maturity": mmy, "tick": (v[4] / 1e9) if v[4] else "", "display_factor": (v[5] / 1e9) if v[5] else "",
-            "contract_multiplier": int(v[6]), "open_interest": int(v[7]) if v[7] != I32NULL else "",
-            "cleared_volume": int(v[8]) if v[8] != I32NULL else "", "update_action": int(v[9]),
-        }
-    for sid, d in defs.items():
-        names.setdefault(sid, d["symbol"])
-    if defs:
-        with w("defs.csv") as f:
-            wr = csv.DictWriter(f, fieldnames=["securityID", "symbol", "group", "asset", "maturity", "tick", "display_factor",
-                                               "contract_multiplier", "open_interest", "cleared_volume", "update_action"])
-            wr.writeheader()
-            for sid in sorted(defs):
-                wr.writerow(defs[sid])
-
     tf = s_tfirst[:nsec[0]] if nsec[0] else np.zeros(1, dtype=np.int64)
     tf = tf[tf > 0]
     summ = [
         "input: %s" % raw_name,
-        "linktype: %d  nano_timestamps: %s  numba: %s  levels: %d  ports: %s  secids: %s" % (
-            linktype, nano, HAVE_NUMBA, L, args.ports or "all", args.secids or "all"),
+        "linktype: %d  nano_timestamps: %s  numba: %s  levels: %d  ports: %s  secids: %s  dedup: %s" % (
+            linktype, nano, HAVE_NUMBA, L, args.ports or "all", args.secids or "all", "on" if args.dedup else "off"),
         "wall: %.1f s" % elapsed,
         "pcap records: %d" % total,
         "udp packets parsed: %d" % cnt[1],
         "messages seen: %d  (46 book entries: %d, 47 MBO skipped: %d, 48 trade entries: %d)" % (cnt[2], cnt[3], cnt[4], cnt[5]),
         "framing errors: %d   per-second rows: %d   rows dropped (cap %d): %d" % (cnt[6], nrow[0], MAXROWS, cnt[7]),
         "entries excluded by --secids: %d   entries dropped (SecurityID table cap %d): %d   instrument definitions (54) stored: %d"
-        % (cnt[8], MAXSEC, cnt[10], cnt[9]),
+        "   definitions dropped (cap %d): %d" % (cnt[8], MAXSEC, cnt[10], cnt[9], DEFMAX, cnt[14]),
+        "duplicate entries seen (same RptSeq again: A/B feeds or retransmission): %d   skipped by --dedup: %s"
+        "   RptSeq gaps (lost messages or templates not decoded): %d"
+        % (cnt[11], cnt[12] if args.dedup else "0 (off)", cnt[13]),
         "distinct SecurityIDs tracked: %d" % nsec[0],
         "event time range (UTC): %s  ->  %s" % (fmt_time(int(tf.min()) if len(tf) else 0), fmt_time(int(t_end[0]))),
     ]
