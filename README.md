@@ -33,6 +33,7 @@ SLL and SLL2. All four byte-order / timestamp variants of the pcap header are ac
 | `--tag NAME` | prefix of the output files (default: the input file name without extension) |
 | `--ports LO,HI` | keep only UDP destination ports in the inclusive range `LO..HI` (default: all) |
 | `--dedup` | skip entries whose RptSeq was already applied (see "Duplicates") |
+| `--fill` | also write a row for every second without messages between an instrument's first and last row (see "How the rows are built") |
 | `--levels N` | book depth to maintain, 1..50 (default 10) |
 | `--secids ID,...` | track only these SecurityIDs; entries for others are counted but not applied |
 | `--names FILE` | CSV with columns `securityID,symbol` (e.g. an earlier `TAG.defs.csv`) used to label `TAG.secid.csv` |
@@ -54,7 +55,8 @@ All prices are written as transmitted: the SBE `PRICE` mantissa divided by 1e9. 
 ### `TAG.sec1.csv` -- one row per (second, SecurityID)
 
 A row exists only for a second in which the instrument received at least one 46/48 message.
-Seconds without messages have no row, so the table is sparse (see "How the rows are built").
+Seconds without messages have no row, so the table is sparse -- unless `--fill` is given (see
+"How the rows are built").
 
 | column | meaning | unit |
 | --- | --- | --- |
@@ -107,9 +109,9 @@ since schema version 10, 216 before): the last one per `securityID` with `symbol
 
 The same text that is printed: input and settings, wall time, pcap records, UDP packets parsed,
 messages seen (46 entries / 47 skipped / 48 trade entries), framing errors, rows written and
-rows dropped, entries excluded by `--secids`, entries dropped because the 8000-instrument table
-was full, instrument definitions stored and dropped, duplicate entries seen and skipped,
-RptSeq gaps, distinct SecurityIDs, event time range, the top 22 instruments and the
+rows dropped, rows added by `--fill`, entries excluded by `--secids`, entries dropped because the
+8000-instrument table was full, instrument definitions stored and dropped, duplicate entries seen
+and skipped, RptSeq gaps, distinct SecurityIDs, event time range, the top 22 instruments and the
 port -> template census.
 
 ## How the rows are built
@@ -125,6 +127,11 @@ port -> template census.
   capture (`SendingTime`), whichever comes first.
 - `valid_ns` and the spread columns only count time during which both best bid and best offer
   exist. Negative prices are stored, but never count as a valid quote.
+- With `--fill` the quiet seconds between an instrument's first and last row get a row each:
+  all counts 0, the quote and depth of the preceding row carried forward, and `valid_ns` /
+  `tw_spread` for a full second if that quote was two-sided, else 0 and empty. Nothing is
+  filled before an instrument's first row or after its last one, and the (second, SecurityID)
+  order of the table is kept. The run summary reports how many rows `--fill` added.
 
 ## Duplicates, gaps, `--dedup`
 
@@ -161,15 +168,44 @@ does not read (statistics 37/49/50/51 also advance RptSeq); the two cannot be to
 - The byte layouts of templates 46, 48 and 54 follow CME's schema; the template-54 offsets and
   the template-46 entry stride were cross-checked against real v9 messages that
   [roq-trading/roq-cme](https://github.com/roq-trading/roq-cme) keeps in its public tests.
+- The level-array book is checked against a deliberately simple reference book on random but
+  valid update sequences (`tests/test_book_differential.py`, at depth 10 and at depth 2 where
+  every slot of the array is visible in the output).
 - The test suite decodes synthetic packets only. The public sample below contains nothing but
   heartbeats. So the book and trade logic has **not** been checked against a live capture inside
   this repository; do that once on your own data before trusting the numbers.
 - Not verified: whether a weekly RptSeq restart always comes with a `'J'` entry (if it does
   not, `--dedup` would drop messages until the sequence passes its old maximum); the offsets of
-  the statistics templates that also advance RptSeq; DeleteThru / DeleteFrom / Overlay on real
-  data.
-- No performance figures are given. On small files the wall time is dominated by numba compiling
-  the kernel once (3.6 s with numba against 0.0 s for the fallback on the 760-packet sample).
+  the statistics templates that also advance RptSeq; that the trade summary really travels on
+  both the MBO and the MBP channel of an instrument (the reason for the `--ports` advice);
+  DeleteThru / DeleteFrom / Overlay on real data.
+- The throughput below is measured on a synthetic capture, not on a trading day. On small files
+  the wall time is dominated by numba compiling the kernel once (3.4 s with numba against 0.0 s
+  for the fallback on the 760-packet sample).
+
+## Throughput
+
+`bench/bench_synth.py` builds a synthetic capture, runs the scanner on both execution paths and
+prints what it measured:
+
+```
+python bench/bench_synth.py                      # 1,000,000 messages, 50 instruments; --json FILE saves the numbers
+```
+
+One run of it (Windows 11, Python 3.14.5, NumPy 2.4.5, numba 0.66.0, one process):
+
+| path | messages (pcap size) | scan only | messages / s | first run |
+| --- | ---: | ---: | ---: | ---: |
+| numba | 1,000,000 (84.7 MB) | 0.88 s, median of 0.88 / 0.88 / 0.85 | 1.1 million | 4.28 s, almost all of it JIT compilation |
+| pure Python (`LQSCAN_NO_NUMBA=1`) | 200,000 (16.9 MB) | 3.69 s, median of 3.64 / 3.69 / 4.29 | 54,000 | 3.93 s |
+
+"Scan only" is the wall time of `lqscan.main()` -- reading the pcap records through writing the
+CSV files -- after one untimed warm-up run, so the JIT compilation is not in it. What these
+numbers do not show: the order flow is random, so the mix of a real capture is different (busier
+instruments, more one-entry bursts, more instruments); nothing is compressed, while a real
+capture is usually a `.pcap.zst` whose decompression adds to the time; the file is in the page
+cache; and it is one machine. Compare the two paths and runs on one machine; do not read the
+absolute value as a promise for a real file.
 
 ## Trying it on a public sample
 
@@ -189,12 +225,12 @@ the run:
 ```
 lqscan: sample.pcap.zst  linktype=1  nano_ts=True  numba=True  levels=10
 input: sample.pcap.zst
-linktype: 1  nano_timestamps: True  numba: True  levels: 10  ports: all  secids: all  dedup: off
-wall: 3.6 s
+linktype: 1  nano_timestamps: True  numba: True  levels: 10  ports: all  secids: all  dedup: off  fill: off
+wall: 3.4 s
 pcap records: 760
 udp packets parsed: 760
 messages seen: 760  (46 book entries: 0, 47 MBO skipped: 0, 48 trade entries: 0)
-framing errors: 0   per-second rows: 0   rows dropped (cap 1200000): 0
+framing errors: 0   per-second rows: 0   rows dropped (cap 1200000): 0   rows added by --fill: 0
 entries excluded by --secids: 0   entries dropped (SecurityID table cap 8000): 0   instrument definitions (54) stored: 0   definitions dropped (cap 8000): 0
 duplicate entries seen (same RptSeq again: A/B feeds or retransmission): 0   skipped by --dedup: 0 (off)   RptSeq gaps (lost messages or templates not decoded): 0
 distinct SecurityIDs tracked: 0
@@ -231,14 +267,16 @@ The packet header is `SequenceNumber uInt32` + `SendingTime uInt64`; each messag
 ```
 pip install numpy numba pytest ruff
 pytest -q                      # every test runs on the numba path and on the pure-Python fallback
-ruff check lqscan.py tests
+ruff check lqscan.py tests bench
+python bench/bench_synth.py    # throughput on a synthetic capture, see "Throughput"
 LQSCAN_NO_NUMBA=1 pytest -q    # also works with the fallback forced everywhere (POSIX shell syntax)
 ```
 
 `tests/mdp_synth.py` builds synthetic MDP 3.0 packets (made-up prices, sizes and SecurityIDs)
 in a temporary directory; `tests/test_lqscan.py` runs `lqscan.main()` on them and checks the
-CSV output. Nothing real is decoded, so the suite proves the decoding logic and the output
-format, not the behaviour on a live capture.
+CSV output; `tests/test_book_differential.py` feeds random valid update sequences to lqscan and
+to a plain-list reference book and compares what comes out. Nothing real is decoded, so the
+suite proves the decoding logic and the output format, not the behaviour on a live capture.
 
 ## License
 
