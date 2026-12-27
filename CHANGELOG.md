@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 ## [Unreleased]
 
 ### Added
+- `--fill`: also write a row for every second without messages between an instrument's first
+  and last row -- counts 0, quote and depth carried forward, a full second of validity if that
+  quote was two-sided. Without the flag the table stays sparse as before; the row order
+  (second, SecurityID) is kept and the run summary says how many rows were added.
+- `bench/bench_synth.py`: throughput of both execution paths on a synthetic capture, with the
+  JIT compilation reported separately; the README quotes one run with its conditions.
+- A differential test (`tests/test_book_differential.py`): random but valid update sequences
+  go to lqscan and to a plain-list reference book; top of book, depth, the top-of-book change
+  counter and the time weighting must agree, at depth 10 and at depth 2.
 - `--dedup`: skip entries whose RptSeq was already applied, which is what happens when the A
   and the B feed of a channel are captured together or the capture contains retransmissions.
   Entries of the same message share one RptSeq and are told apart from repeats. `'J'`
@@ -49,6 +58,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   summary reports both counts.
 - The message counter is carried across the 64 MiB chunks of a file. It used to restart with
   every chunk, so the first message of a new chunk could pass for one already counted.
+- After a `'J'` book reset the spread state survived the reset: `valid_ns` and `tw_spread`
+  kept being credited with the quote from before the reset until the next bid/offer entry
+  arrived, so the reset's own row could show two empty sides and `valid_ns > 0`. An empty book
+  is not two-sided now. (Found by the differential test.)
 - `bytes.from_hex` (a typo for `fromhex`) made every input whose magic number is not one
   of the first three pcap variants raise `AttributeError` instead of being handled. Nanosecond
   pcap files written big-endian are decoded again, and pcapng / non-pcap inputs exit with
@@ -57,5 +70,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Changed
 - README rewritten: what every output column means and in which unit, how the per-second
-  rows are built, the sparse-row convention, duplicates and `--dedup`, the limitations, what
-  is and is not verified, a run on a public sample, and how to verify.
+  rows are built, the sparse-row convention and `--fill`, duplicates and `--dedup`, the
+  limitations, what is and is not verified, throughput with its method, a run on a public
+  sample, and how to verify.
