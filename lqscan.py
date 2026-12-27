@@ -8,17 +8,19 @@ per security and emits SMALL aggregates only (per-second per-instrument rows), s
 raw market data ever leaves the VM.
 
 Usage (on the lab VM, inside the venv):
-    python lqscan.py FILE.pcap.zst [--out DIR] [--tag NAME] [--ports LO,HI] [--dedup]
+    python lqscan.py FILE.pcap.zst [--out DIR] [--tag NAME] [--ports LO,HI] [--dedup] [--fill]
     python lqscan.py -                       < FILE.pcap.zst        # stdin
     zstd -dc FILE.pcap.zst | python lqscan.py -                     # if zstandard is missing
     --ports takes an inclusive range: the A and B feeds of a channel sit on neighbouring ports
     (e.g. 14310 and 14311), so a range that covers both counts every message twice unless --dedup
     is given.  --dedup skips entries whose RptSeq was already applied; without it they are counted.
+    --fill writes a row for every quiet second between an instrument's first and last row.
 
 Outputs (CSV) in --out:
     TAG.sec1.csv    one row per (second, SecurityID) *that has at least one message*: message/
                     entry/trade counts, volume, last top-of-book quote, depth sums,
-                    time-weighted spread, validity.  Seconds without messages produce no row.
+                    time-weighted spread, validity.  Seconds without messages produce no row
+                    unless --fill is given.
     TAG.secid.csv   per-SecurityID summary (trade price range etc. -> identify the contract)
     TAG.ports.csv   packet counts by (UDP dst port, template id)
     TAG.defs.csv    instrument definitions (template 54), last one per SecurityID, if any
@@ -39,6 +41,7 @@ Layout facts (templates_FixBinary.xml, schema id=1 version=13, little endian):
 """
 import argparse
 import csv
+import heapq
 import os
 import struct
 import sys
@@ -587,6 +590,9 @@ def main():
     ap.add_argument("--dedup", action="store_true",
                     help="skip entries whose RptSeq was already applied (same message seen on the A and B feed, "
                          "or retransmitted); without it duplicates are only counted")
+    ap.add_argument("--fill", action="store_true",
+                    help="also write a row for every second without messages between an instrument's first and last "
+                         "row (quote carried forward, counts 0)")
     args = ap.parse_args()
 
     fh, raw_name = open_input(args.input)
@@ -719,25 +725,50 @@ def main():
     def w(name):
         return open(os.path.join(args.out, "%s.%s" % (tag, name)), "w", newline="", encoding="utf-8")
 
+    def sec1_fields(sec, sid, nmsg, nent, ntrd, vol, bvol, svol, bp, ap, bs, asz, db, da, valid, tw, l1):
+        """One TAG.sec1.csv row.  valid is in ns, tw the time-weighted spread in price * seconds."""
+        avg = (tw * 1e9 / valid) if valid > 0 else ""
+        return [time.strftime("%Y-%m-%d %H:%M:%S", time.gmtime(int(sec))), int(sec),
+                int(sid), int(nmsg), int(nent), int(ntrd), int(vol), int(bvol), int(svol),
+                bp / 1e9 if bp != 0 else "", ap / 1e9 if ap != 0 else "",   # empty side -> empty field
+                int(bs), int(asz), int(db), int(da), int(valid),
+                ("%.6g" % tw) if valid > 0 else "", ("%.6g" % avg) if valid > 0 else "", int(l1)]
+
+    def per_instrument(rows_):
+        """CSV fields for one instrument's rows in time order; with --fill a row is inserted for every
+        quiet second between them (quote carried forward, no activity, and by the "quote is unchanged
+        between messages" rule two-sided for the whole second or for none of it)."""
+        prev = None
+        for r in rows_:
+            v = R[r]
+            sec = int(v[C_SEC])
+            if args.fill and prev is not None and sec > prev[0] + 1:
+                psec, pv = prev
+                bp, ap = pv[C_B1P], pv[C_A1P]
+                valid = NS if (bp > 0 and ap > 0) else 0
+                tw = float(ap - bp) * 1e-9 if valid else 0.0
+                for s in range(psec + 1, sec):
+                    yield sec1_fields(s, v[C_SID], 0, 0, 0, 0, 0, 0, bp, ap, pv[C_B1S], pv[C_A1S],
+                                      pv[C_DB], pv[C_DA], valid, tw, 0)
+                    nfill[0] += 1
+            yield sec1_fields(sec, v[C_SID], v[C_MSG], v[C_ENT], v[C_TRD], v[C_VOL], v[C_BVOL], v[C_SVOL],
+                              v[C_B1P], v[C_A1P], v[C_B1S], v[C_A1S], v[C_DB], v[C_DA], v[C_VALID], RF[r, 0], v[C_L1])
+            prev = (sec, v)
+
+    nfill = [0]
     with w("sec1.csv") as f:
         wr = csv.writer(f)
         wr.writerow(["time_utc", "sec_epoch", "securityID", "n_msgs", "n_entries", "n_trades", "volume",
                      "buy_volume", "sell_volume", "bid1_px", "ask1_px", "bid1_sz", "ask1_sz",
                      "depth_bid5", "depth_ask5", "valid_ns", "tw_spread", "avg_spread_px", "n_l1_changes"])
         order = np.lexsort((R[:nrow[0], C_SID], R[:nrow[0], C_SEC]))
+        groups = {}
         for r in order:
-            v = R[r]
-            tw = RF[r, 0]                      # price * seconds
-            valid = v[C_VALID]
-            avg = (tw * 1e9 / valid) if valid > 0 else ""          # price
-            bp, ap = v[C_B1P], v[C_A1P]
-            wr.writerow([time.strftime("%Y-%m-%d %H:%M:%S", time.gmtime(int(v[C_SEC]))), int(v[C_SEC]),
-                         int(v[C_SID]), int(v[C_MSG]), int(v[C_ENT]), int(v[C_TRD]), int(v[C_VOL]),
-                         int(v[C_BVOL]), int(v[C_SVOL]),
-                         bp / 1e9 if bp != 0 else "", ap / 1e9 if ap != 0 else "",   # empty side -> empty field
-                         int(v[C_B1S]), int(v[C_A1S]),
-                         int(v[C_DB]), int(v[C_DA]), int(valid), ("%.6g" % tw) if valid > 0 else "",
-                         ("%.6g" % avg) if valid > 0 else "", int(v[C_L1])])
+            groups.setdefault(int(R[r, C_SID]), []).append(r)
+        # one stream per instrument, merged back into (second, SecurityID) order
+        streams = [per_instrument(groups[sid]) for sid in sorted(groups)]
+        for row in heapq.merge(*streams, key=lambda row: (row[1], row[2])):
+            wr.writerow(row)
     # ---- instrument definitions (template 54): keep the last row per SecurityID.  Done before
     # TAG.secid.csv is written so that the symbols found in this capture label that file too
     # (labels given with --names still win).
@@ -805,13 +836,15 @@ def main():
     tf = tf[tf > 0]
     summ = [
         "input: %s" % raw_name,
-        "linktype: %d  nano_timestamps: %s  numba: %s  levels: %d  ports: %s  secids: %s  dedup: %s" % (
-            linktype, nano, HAVE_NUMBA, L, args.ports or "all", args.secids or "all", "on" if args.dedup else "off"),
+        "linktype: %d  nano_timestamps: %s  numba: %s  levels: %d  ports: %s  secids: %s  dedup: %s  fill: %s" % (
+            linktype, nano, HAVE_NUMBA, L, args.ports or "all", args.secids or "all",
+            "on" if args.dedup else "off", "on" if args.fill else "off"),
         "wall: %.1f s" % elapsed,
         "pcap records: %d" % total,
         "udp packets parsed: %d" % cnt[1],
         "messages seen: %d  (46 book entries: %d, 47 MBO skipped: %d, 48 trade entries: %d)" % (cnt[2], cnt[3], cnt[4], cnt[5]),
-        "framing errors: %d   per-second rows: %d   rows dropped (cap %d): %d" % (cnt[6], nrow[0], MAXROWS, cnt[7]),
+        "framing errors: %d   per-second rows: %d   rows dropped (cap %d): %d   rows added by --fill: %d"
+        % (cnt[6], nrow[0], MAXROWS, cnt[7], nfill[0]),
         "entries excluded by --secids: %d   entries dropped (SecurityID table cap %d): %d   instrument definitions (54) stored: %d"
         "   definitions dropped (cap %d): %d" % (cnt[8], MAXSEC, cnt[10], cnt[9], DEFMAX, cnt[14]),
         "duplicate entries seen (same RptSeq again: A/B feeds or retransmission): %d   skipped by --dedup: %s"

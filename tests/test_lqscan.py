@@ -242,7 +242,7 @@ def test_cli_entry_point(tmp_path):
     assert bad.returncode == 2 and "not a pcap file" in bad.stderr
     pcapng = call("-", "--out", str(out), data=struct.pack("<I", 0x0A0D0D0A) + bytes(64))
     assert pcapng.returncode == 2 and "pcapng is not supported" in pcapng.stderr
-    assert "--dedup" in helped.stdout
+    assert "--dedup" in helped.stdout and "--fill" in helped.stdout
 
 
 # ------------------------------------------------------------------ duplicates, gaps (RptSeq)
@@ -368,3 +368,39 @@ def test_full_definition_table_drops_rows_and_says_so(run):
     r = run(capture(*packets))
     assert "instrument definitions (54) stored: 8000   definitions dropped (cap 8000): 1" in r.run
     assert len(r.defs) == 8000
+
+
+# ------------------------------------------------------------------ --fill: rows for quiet seconds
+def test_fill_adds_rows_for_the_seconds_without_messages(run):
+    pcap = capture(pkt(T0, two_sided(T0)), pkt(T0 + 3 * NS, book(T0 + 3 * NS, entry46(100.0, 12, action=CHANGE, rptseq=2)), seq=2))
+    sparse = run(pcap)
+    assert [r["sec_epoch"] for r in sparse.rows_for(SID)] == [str(SEC0), str(SEC0 + 3)]     # seconds 1 and 2 absent
+    assert "rows added by --fill: 0" in sparse.run
+    dense = run(pcap, "--fill")
+    assert "fill: on" in dense.run and "rows added by --fill: 2" in dense.run
+    rows = dense.rows_for(SID)
+    assert [r["sec_epoch"] for r in rows] == [str(SEC0 + k) for k in range(4)]
+    for k in (1, 2):
+        r = rows[k]                                    # quiet second: no activity, quote carried forward
+        assert (r["n_msgs"], r["n_entries"], r["n_trades"], r["volume"], r["n_l1_changes"]) == ("0", "0", "0", "0", "0")
+        assert (r["bid1_px"], r["ask1_px"], r["bid1_sz"], r["ask1_sz"], r["depth_bid5"], r["depth_ask5"]) == (
+            "100.0", "101.0", "10", "10", "10", "10")
+        assert (r["valid_ns"], r["tw_spread"], r["avg_spread_px"]) == ("1000000000", "1", "1")
+        assert r["time_utc"] == "2023-11-14 22:13:2%d" % k
+    assert rows[3]["bid1_sz"] == "12"                  # the real row after the gap keeps its own values
+    assert rows[3]["n_l1_changes"] == "1"
+
+
+def test_fill_keeps_the_row_order_and_carries_an_empty_side(run):
+    pcap = capture(
+        pkt(T0, two_sided(T0)),                                                           # A, second 0
+        pkt(T0 + NS, book(T0 + NS, entry46(50.0, 5, sid=OTHER)), seq=2),                  # B, second 1
+        pkt(T0 + 2 * NS, book(T0 + 2 * NS, entry46(101.0, 10, action=DELETE, etype=OFFER, rptseq=2)), seq=3),  # A, ask gone
+        pkt(T0 + 4 * NS, book(T0 + 4 * NS, entry46(100.0, 12, action=CHANGE, rptseq=3)), seq=4))                # A, second 4
+    rows = run(pcap, "--fill").sec1
+    assert [(int(r["sec_epoch"]) - SEC0, r["securityID"]) for r in rows] == [
+        (0, str(SID)), (1, str(SID)), (1, str(OTHER)), (2, str(SID)), (3, str(SID)), (4, str(SID))]
+    quiet = rows[4]                                   # A's second 3: ask side empty -> no validity, empty ask
+    assert (quiet["n_msgs"], quiet["ask1_px"], quiet["valid_ns"], quiet["tw_spread"], quiet["avg_spread_px"]) == (
+        "0", "", "0", "", "")
+    assert (quiet["bid1_px"], quiet["bid1_sz"], quiet["depth_ask5"]) == ("100.0", "10", "0")
