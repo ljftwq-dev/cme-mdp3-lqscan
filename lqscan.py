@@ -464,6 +464,7 @@ def scan_chunk(buf, roff, rlen, linktype, port_lo, port_hi,
                                 px = 0
                             if et == 74:                       # 'J' book reset
                                 clear_book(i, bpx, bsz, apx, asz)
+                                refresh_top(i, cur_spread, two_sided, bpx, bsz, apx, asz)   # empty book: no valid quote
                             elif et == 48 or et == 49:         # '0' bid / '1' offer
                                 b0 = bpx[i, 0]
                                 a0 = apx[i, 0]
