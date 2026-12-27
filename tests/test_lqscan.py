@@ -304,6 +304,19 @@ def test_book_reset_starts_the_sequence_over_and_only_that_does(run):
     assert "messages seen: 5" in r.run
 
 
+def test_book_reset_ends_the_validity_at_once(run):
+    """After a 'J' reset the book is empty: no two-sided time may be credited until quotes are back.
+    (The spread state used to survive the reset, so the reset's own row showed valid_ns > 0.)"""
+    pcap = capture(pkt(T0, two_sided(T0)),
+                   pkt(T0 + 2 * NS, book(T0 + 2 * NS, entry46(0, 0, etype=RESET, rptseq=1)), seq=2),
+                   pkt(T0 + 5 * NS, book(T0 + 5 * NS, entry46(100.0, 10, rptseq=2), entry46(101.0, 10, etype=OFFER, rptseq=2)), seq=3))
+    rows = run(pcap).rows_for(SID)
+    assert [r["sec_epoch"] for r in rows] == [str(SEC0), str(SEC0 + 2), str(SEC0 + 5)]
+    assert (rows[0]["valid_ns"], rows[0]["tw_spread"]) == ("1000000000", "1")          # the second before the reset
+    assert (rows[1]["bid1_px"], rows[1]["ask1_px"], rows[1]["valid_ns"], rows[1]["tw_spread"]) == ("", "", "0", "")
+    assert (rows[2]["bid1_px"], rows[2]["ask1_px"], rows[2]["valid_ns"]) == ("100.0", "101.0", "0")   # last packet of the file
+
+
 # ------------------------------------------------------------------ chunking
 def test_message_counter_survives_chunk_boundaries(run, monkeypatch):
     """The message counter used to restart with every 64 MiB chunk, so the first message of a new
